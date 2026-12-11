@@ -26,7 +26,7 @@ def _l2_normalize(vec: np.ndarray) -> np.ndarray:
 
 
 class FaceService:
-    """Singleton wrapper around InsightFace buffalo_l tuned for 2 vCPU / 4 GiB RAM."""
+    """Singleton wrapper around InsightFace buffalo_s tuned for 512 MB RAM."""
 
     def __init__(self) -> None:
         self._app: Optional[FaceAnalysis] = None
@@ -45,7 +45,7 @@ class FaceService:
             def __init__(self, path_or_bytes, sess_options=None, providers=None, **kwargs):
                 opts = sess_options or ort.SessionOptions()
                 opts.enable_cpu_mem_arena = False
-                opts.intra_op_num_threads = 2
+                opts.intra_op_num_threads = 1
                 opts.inter_op_num_threads = 1
                 super().__init__(
                     path_or_bytes,
@@ -67,7 +67,7 @@ class FaceService:
             app.prepare(ctx_id=0, det_size=(settings.det_size, settings.det_size))
             self._app = app
             logger.info(
-                "Loaded InsightFace model '%s' (det_size=%d, arena disabled, intra=2, inter=1).",
+                "Loaded InsightFace model '%s' (det_size=%d, arena disabled, intra=1, inter=1).",
                 settings.insightface_model,
                 settings.det_size,
             )

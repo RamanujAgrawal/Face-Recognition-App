@@ -6,19 +6,19 @@ services:
     ports:
       - "8000:8000"
     environment:
+      PORT: "8000"
       GOOGLE_DRIVE_API_KEY: ${GOOGLE_DRIVE_API_KEY:-}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000}
       SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-3600}
       INSIGHTFACE_HOME: /app/models
       TEMP_DIR: /tmp/face_extractor
       DB_PATH: /tmp/face_extractor/jobs.db
-      OMP_NUM_THREADS: "2"
-      OPENBLAS_NUM_THREADS: "2"
-      MKL_NUM_THREADS: "2"
-    cpus: "2.0"
-    mem_limit: 4g
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    mem_limit: 512m
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s
       timeout: 10s
       retries: 3

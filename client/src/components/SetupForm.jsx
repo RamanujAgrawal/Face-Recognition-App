@@ -19,6 +19,7 @@ import ThresholdSlider from "./ThresholdSlider";
 export default function SetupForm({
   onSubmit,
   isSubmitting,
+  isWakingServer,
   isScanning,
   submitError,
   onClearError,
@@ -243,7 +244,11 @@ export default function SetupForm({
           {isSubmitting ? (
             <>
               <Loader2 className="h-4 w-4 animate-spin" />
-              <span>Preparing Scan...</span>
+              <span>
+                {isWakingServer
+                  ? "Waking up server (takes ~45s on first request)..."
+                  : "Preparing Scan..."}
+              </span>
             </>
           ) : (
             <>

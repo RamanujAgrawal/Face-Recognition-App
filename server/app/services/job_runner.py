@@ -176,7 +176,7 @@ class JobRunner:
                     return
 
                 queue: asyncio.Queue[Optional[tuple[drive_service.DriveImageEntry, Path]]] = asyncio.Queue(
-                    maxsize=4
+                    maxsize=3
                 )
                 counters = {"scanned": 0, "matched": 0, "skipped": 0}
                 producer_error: Optional[BaseException] = None

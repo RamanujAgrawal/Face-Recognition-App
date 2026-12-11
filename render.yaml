@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: face-extractor-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./server/Dockerfile
+    dockerContext: ./server
+    healthCheckPath: /health
+    envVars:
+      - key: GOOGLE_DRIVE_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: INSIGHTFACE_HOME
+        value: /app/models
+      - key: TEMP_DIR
+        value: /tmp/face_extractor
+      - key: DB_PATH
+        value: /tmp/face_extractor/jobs.db
+      - key: SESSION_TTL_SECONDS
+        value: "3600"
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: OPENBLAS_NUM_THREADS
+        value: "1"
+      - key: MKL_NUM_THREADS
+        value: "1"

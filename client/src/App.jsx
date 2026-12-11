@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CheckCircle2, Info } from "lucide-react";
+import { CheckCircle2, Info, Loader2, RefreshCw } from "lucide-react";
 import {
   createScanJob,
   deleteJobSession,
   downloadSinglePhoto,
   downloadZipArchive,
   subscribeJobEvents,
+  wakeUpServer,
 } from "./api/client";
 import Header from "./components/Header";
 import LightboxModal from "./components/LightboxModal";
@@ -21,7 +22,9 @@ export default function App() {
     document.documentElement.classList.contains("dark") ? "dark" : "light"
   );
 
+  const [serverStatus, setServerStatus] = useState("checking"); // "checking" | "waking" | "ready" | "unreachable"
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isWakingOnSubmit, setIsWakingOnSubmit] = useState(false);
   const [submitError, setSubmitError] = useState(null);
   const [jobState, setJobState] = useState(null);
   const [matches, setMatches] = useState([]);
@@ -39,11 +42,24 @@ export default function App() {
     document.documentElement.classList.toggle("dark", next === "dark");
   };
 
+  const runWakeupPing = useCallback(async () => {
+    setServerStatus("checking");
+    try {
+      await wakeUpServer({
+        onSlowWakeup: () => setServerStatus("waking"),
+      });
+      setServerStatus("ready");
+    } catch {
+      setServerStatus("unreachable");
+    }
+  }, []);
+
   useEffect(() => {
+    runWakeupPing();
     return () => {
       unsubscribeRef.current?.();
     };
-  }, []);
+  }, [runWakeupPing]);
 
   const startStream = useCallback(
     (jobId) => {
@@ -121,6 +137,7 @@ export default function App() {
     setSubmitError(null);
     setActionToast(null);
     setIsSubmitting(true);
+    setIsWakingOnSubmit(serverStatus === "waking");
 
     try {
       const token = getValidToken();
@@ -130,7 +147,12 @@ export default function App() {
         referenceImages,
         referenceVideo,
         accessToken: token,
+        onSlowRequest: () => {
+          setIsWakingOnSubmit(true);
+          setServerStatus("waking");
+        },
       });
+      setServerStatus("ready");
 
       setMatches([]);
       setSelectedIds(new Set());
@@ -160,6 +182,7 @@ export default function App() {
       });
     } finally {
       setIsSubmitting(false);
+      setIsWakingOnSubmit(false);
     }
   };
 
@@ -240,10 +263,32 @@ export default function App() {
       <Header theme={theme} onToggleTheme={toggleTheme} />
 
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 sm:py-8">
+        {serverStatus === "waking" && (
+          <div className="flex items-center gap-2.5 rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-4 py-2.5 text-xs font-medium text-indigo-700 dark:text-indigo-300">
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+            <span>Waking up server (takes ~45s on first request)...</span>
+          </div>
+        )}
+
+        {serverStatus === "unreachable" && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-amber-800 dark:text-amber-300">
+            <span>Server did not respond yet. It may still be starting up.</span>
+            <button
+              type="button"
+              onClick={runWakeupPing}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-amber-500"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Retry Connection</span>
+            </button>
+          </div>
+        )}
+
         {!jobState && (
           <SetupForm
             onSubmit={handleStartScan}
             isSubmitting={isSubmitting}
+            isWakingServer={isWakingOnSubmit || serverStatus === "waking"}
             isScanning={isScanning}
             submitError={submitError}
             onClearError={() => setSubmitError(null)}

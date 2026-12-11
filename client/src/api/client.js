@@ -1,4 +1,6 @@
 export const API_BASE = (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(/\/+$/, "");
+export const REQUEST_TIMEOUT_MS = 90000;
+export const COLD_START_HINT_DELAY_MS = 4000;
 
 export class ApiClientError extends Error {
   constructor(message, code = "REQUEST_FAILED", status = 500) {
@@ -22,10 +24,64 @@ async function parseErrorResponse(res) {
   return new ApiClientError(detail, code, res.status);
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      throw new ApiClientError(
+        "Request timed out after 90 seconds while waiting for the server.",
+        "REQUEST_TIMEOUT",
+        504
+      );
+    }
+    throw new ApiClientError(
+      "Could not reach the backend server. Please verify it is running and try again.",
+      "NETWORK_ERROR",
+      0
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function resolveApiUrl(path) {
   if (!path) return "";
   if (path.startsWith("http://") || path.startsWith("https://")) return path;
   return `${API_BASE}${path.startsWith("/") ? "" : "/"}${path}`;
+}
+
+export async function wakeUpServer({ onSlowWakeup, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  const startedAt = Date.now();
+  const slowTimer = setTimeout(() => {
+    onSlowWakeup?.();
+  }, COLD_START_HINT_DELAY_MS);
+
+  try {
+    while (true) {
+      const elapsed = Date.now() - startedAt;
+      const remaining = Math.max(5000, timeoutMs - elapsed);
+      try {
+        const res = await fetchWithTimeout(`${API_BASE}/health`, { method: "GET" }, remaining);
+        if (res.ok) {
+          return await res.json();
+        }
+        // Retry briefly on cold-start 502/503/504 responses from proxy while container boots
+        if (res.status < 500 || Date.now() - startedAt >= timeoutMs - 3000) {
+          throw await parseErrorResponse(res);
+        }
+      } catch (err) {
+        if (Date.now() - startedAt >= timeoutMs - 3000) {
+          throw err;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+    }
+  } finally {
+    clearTimeout(slowTimer);
+  }
 }
 
 export async function createScanJob({
@@ -34,6 +90,7 @@ export async function createScanJob({
   referenceImages = [],
   referenceVideo = null,
   accessToken = null,
+  onSlowRequest = null,
 }) {
   const formData = new FormData();
   formData.append("drive_url", driveUrl.trim());
@@ -52,20 +109,34 @@ export async function createScanJob({
     headers.Authorization = `Bearer ${accessToken}`;
   }
 
-  const res = await fetch(`${API_BASE}/api/jobs`, {
-    method: "POST",
-    headers,
-    body: formData,
-  });
+  const slowTimer = onSlowRequest
+    ? setTimeout(() => {
+        onSlowRequest();
+      }, COLD_START_HINT_DELAY_MS)
+    : null;
 
-  if (!res.ok) {
-    throw await parseErrorResponse(res);
+  try {
+    const res = await fetchWithTimeout(
+      `${API_BASE}/api/jobs`,
+      {
+        method: "POST",
+        headers,
+        body: formData,
+      },
+      REQUEST_TIMEOUT_MS
+    );
+
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    return res.json();
+  } finally {
+    if (slowTimer) clearTimeout(slowTimer);
   }
-  return res.json();
 }
 
 export async function getJobStatus(jobId) {
-  const res = await fetch(`${API_BASE}/api/jobs/${jobId}`);
+  const res = await fetchWithTimeout(`${API_BASE}/api/jobs/${jobId}`, {}, REQUEST_TIMEOUT_MS);
   if (!res.ok) {
     throw await parseErrorResponse(res);
   }
@@ -168,7 +239,11 @@ function triggerBlobDownload(blob, filename) {
 }
 
 export async function downloadSinglePhoto(jobId, photoId, filename) {
-  const res = await fetch(`${API_BASE}/api/jobs/${jobId}/photos/${photoId}?download=1`);
+  const res = await fetchWithTimeout(
+    `${API_BASE}/api/jobs/${jobId}/photos/${photoId}?download=1`,
+    {},
+    REQUEST_TIMEOUT_MS
+  );
   if (!res.ok) {
     throw await parseErrorResponse(res);
   }
@@ -177,11 +252,15 @@ export async function downloadSinglePhoto(jobId, photoId, filename) {
 }
 
 export async function downloadZipArchive(jobId, photoIds = null) {
-  const res = await fetch(`${API_BASE}/api/jobs/${jobId}/download-zip`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ photo_ids: photoIds && photoIds.length ? photoIds : null }),
-  });
+  const res = await fetchWithTimeout(
+    `${API_BASE}/api/jobs/${jobId}/download-zip`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ photo_ids: photoIds && photoIds.length ? photoIds : null }),
+    },
+    REQUEST_TIMEOUT_MS
+  );
 
   if (!res.ok) {
     throw await parseErrorResponse(res);
@@ -195,7 +274,7 @@ export async function downloadZipArchive(jobId, photoIds = null) {
 
 export async function deleteJobSession(jobId) {
   try {
-    await fetch(`${API_BASE}/api/jobs/${jobId}`, { method: "DELETE" });
+    await fetchWithTimeout(`${API_BASE}/api/jobs/${jobId}`, { method: "DELETE" }, 15000);
   } catch {
     // Best-effort cleanup
   }

@@ -20,7 +20,7 @@ def _to_rgb(img: Image.Image) -> Image.Image:
     return img.convert("RGB")
 
 
-def load_for_inference(path: Path, max_edge: int = 1600) -> np.ndarray:
+def load_for_inference(path: Path, max_edge: int = 1280) -> np.ndarray:
     """
     Open an image from disk with minimal RAM footprint:
     - Apply JPEG DCT draft() scaling when applicable
@@ -53,7 +53,7 @@ def save_matched_jpg(
     src_path: Path,
     dest_path: Path,
     thumb_path: Path,
-    quality: int = 95,
+    quality: int = 92,
     thumb_max_edge: int = 360,
 ) -> tuple[int, int]:
     """

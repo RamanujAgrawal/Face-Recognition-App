@@ -64,4 +64,10 @@ async def api_error_handler(_: Request, exc: ApiError) -> JSONResponse:
     )
 
 
+@app.get("/")
+@app.get("/health")
+async def lightweight_health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
 app.include_router(router)

@@ -21,11 +21,11 @@ class Settings(BaseSettings):
     db_path: Path | None = None
     session_ttl_seconds: int = 3600
     insightface_home: str = os.path.expanduser("~/.insightface")
-    insightface_model: str = "buffalo_l"
-    det_size: int = 1024
-    max_image_edge: int = 1600
+    insightface_model: str = "buffalo_s"
+    det_size: int = 640
+    max_image_edge: int = 1280
     thumb_max_edge: int = 360
-    output_jpg_quality: int = 95
+    output_jpg_quality: int = 92
     max_ref_images: int = 5
     max_ref_video_mb: int = 15
     disk_usage_max_percent: int = 80
@@ -38,7 +38,11 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins_list(self) -> list[str]:
-        origins = [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+        origins = [
+            origin.strip().rstrip("/")
+            for origin in self.cors_origins.split(",")
+            if origin.strip().rstrip("/")
+        ]
         return origins or ["http://localhost:5173"]
 
 

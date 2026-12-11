@@ -350,3 +350,27 @@ def test_job_runner_streaming_pipeline_deletes_incoming_files(tmp_path):
     assert Path(matches[0]["file_path"]).exists()
     assert Path(matches[0]["thumb_path"]).exists()
 
+
+def test_lightweight_health_and_cors_trailing_slash_stripping(monkeypatch):
+    monkeypatch.setattr(
+        settings,
+        "cors_origins",
+        "https://driveface-app.vercel.app/, http://localhost:5173/ ",
+    )
+    assert settings.cors_origins_list == [
+        "https://driveface-app.vercel.app",
+        "http://localhost:5173",
+    ]
+
+    with patch.object(face_service, "load_model", return_value=None) as mock_load:
+        client = TestClient(app)
+        res_health = client.get("/health")
+        res_root = client.get("/")
+
+    assert res_health.status_code == 200
+    assert res_health.json() == {"status": "ok"}
+    assert res_root.status_code == 200
+    assert res_root.json() == {"status": "ok"}
+    # Lightweight endpoints must not trigger extra model load calls beyond lifespan
+    assert mock_load.call_count <= 1
+
