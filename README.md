@@ -13,8 +13,8 @@ Full-stack web application for extracting photos of a specific person from **pub
 - **512 MB RAM Streaming Pipeline (Render Free Tier Ready):**
   - Sequential job execution (`uvicorn main:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1` + `asyncio.Semaphore(1)`).
   - Bounded disk-backed `asyncio.Queue(maxsize=3)` producer-consumer streaming one Drive file at a time to `/tmp/<job_id>/current/` (pausing if `/tmp` exceeds 80%).
-  - InsightFace `buffalo_s` (`det_size=(640, 640)`) pre-cached in Docker, with `onnxruntime.SessionOptions` (`enable_cpu_mem_arena=False`, `intra_op_num_threads=1`, `inter_op_num_threads=1`) and `OMP_NUM_THREADS=1`.
-  - Pillow `Image.draft()` + EXIF-safe `1280px` inference downscaling, `quality=92` RGB `.jpg` conversion (stripped EXIF thumbnails) for matches, and `gc.collect()` every 50 images.
+  - InsightFace `buffalo_sc` (`det_size=(640, 640)`, `allowed_modules=['detection', 'recognition']`) pre-cached in `/root/.insightface` and lazy-loaded via `get_face_app()` on first scan with `onnxruntime.SessionOptions` (`enable_cpu_mem_arena=False`, `enable_mem_pattern=False`, `intra_op_num_threads=1`, `inter_op_num_threads=1`) plus `MALLOC_ARENA_MAX=2` and single-thread BLAS/OMP caps.
+  - Pillow `Image.draft()` + EXIF-safe `1024px` inference downscaling, `quality=92` RGB `.jpg` conversion (stripped EXIF thumbnails) for matches, and `gc.collect()` every 25 images.
 - **Cold-Start UX, Zero-RAM Downloads & Cleanup:**
   - Frontend automatically pings `GET /health` with 90-second timeouts and displays *"Waking up server (takes ~45s on first request)..."* if Render cold-starts past 4 seconds.
   - Real-time SSE progress stream with polling fallback, responsive gallery with selection checkboxes, lightbox preview, individual `.jpg` downloads, and `zipstream-ng` (`ZIP_STORED`) combined ZIP streaming.
@@ -27,7 +27,7 @@ Full-stack web application for extracting photos of a specific person from **pub
 ```text
 Face-Recognition-App/
 ├── client/                  # React (Vite) + Tailwind CSS + Lucide + @react-oauth/google
-├── server/                  # Python 3.11 + FastAPI + InsightFace (buffalo_s) + zipstream-ng
+├── server/                  # Python 3.11 + FastAPI + InsightFace (buffalo_sc) + zipstream-ng
 ├── render.yaml              # Render Free Tier Docker Blueprint (512 MB RAM, /health check)
 ├── docker-compose.yml       # Local full-stack test orchestration (512 MB server limit)
 └── .env.example             # Root environment variables template

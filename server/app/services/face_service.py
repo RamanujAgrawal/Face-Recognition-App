@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import gc
 import logging
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -26,59 +29,73 @@ def _l2_normalize(vec: np.ndarray) -> np.ndarray:
 
 
 class FaceService:
-    """Singleton wrapper around InsightFace buffalo_s tuned for 512 MB RAM."""
+    """Lazy-loaded singleton wrapper around InsightFace buffalo_sc (<320 MB peak RAM)."""
 
     def __init__(self) -> None:
         self._app: Optional[FaceAnalysis] = None
+        self._thread_lock = threading.Lock()
+        self._async_lock: Optional[asyncio.Lock] = None
 
     @property
     def is_loaded(self) -> bool:
         return self._app is not None
 
-    def load_model(self) -> None:
+    async def ensure_loaded(self) -> None:
         if self._app is not None:
             return
+        if self._async_lock is None:
+            self._async_lock = asyncio.Lock()
+        async with self._async_lock:
+            if self._app is None:
+                await asyncio.to_thread(self.load_model)
 
-        original_session = ort.InferenceSession
+    def load_model(self) -> FaceAnalysis:
+        if self._app is not None:
+            return self._app
 
-        class LowMemInferenceSession(original_session):  # type: ignore[misc, valid-type]
-            def __init__(self, path_or_bytes, sess_options=None, providers=None, **kwargs):
-                opts = sess_options or ort.SessionOptions()
-                opts.enable_cpu_mem_arena = False
-                opts.intra_op_num_threads = 1
-                opts.inter_op_num_threads = 1
-                super().__init__(
-                    path_or_bytes,
-                    sess_options=opts,
-                    providers=providers or ["CPUExecutionProvider"],
-                    **kwargs,
+        with self._thread_lock:
+            if self._app is not None:
+                return self._app
+
+            original_session = ort.InferenceSession
+
+            class LowMemInferenceSession(original_session):  # type: ignore[misc, valid-type]
+                def __init__(self, path_or_bytes, sess_options=None, providers=None, **kwargs):
+                    opts = sess_options or ort.SessionOptions()
+                    opts.enable_cpu_mem_arena = False
+                    opts.enable_mem_pattern = False
+                    opts.intra_op_num_threads = 1
+                    opts.inter_op_num_threads = 1
+                    super().__init__(
+                        path_or_bytes,
+                        sess_options=opts,
+                        providers=["CPUExecutionProvider"],
+                        **kwargs,
+                    )
+
+            ort.InferenceSession = LowMemInferenceSession  # type: ignore[assignment]
+            try:
+                from insightface.app import FaceAnalysis
+
+                app = FaceAnalysis(
+                    name=settings.insightface_model,
+                    root=settings.insightface_home,
+                    allowed_modules=["detection", "recognition"],
                 )
-
-        ort.InferenceSession = LowMemInferenceSession  # type: ignore[assignment]
-        try:
-            from insightface.app import FaceAnalysis
-
-            app = FaceAnalysis(
-                name=settings.insightface_model,
-                root=settings.insightface_home,
-                providers=["CPUExecutionProvider"],
-                allowed_modules=["detection", "recognition"],
-            )
-            app.prepare(ctx_id=0, det_size=(settings.det_size, settings.det_size))
-            self._app = app
-            logger.info(
-                "Loaded InsightFace model '%s' (det_size=%d, arena disabled, intra=1, inter=1).",
-                settings.insightface_model,
-                settings.det_size,
-            )
-        finally:
-            ort.InferenceSession = original_session  # type: ignore[assignment]
+                app.prepare(ctx_id=-1, det_size=(settings.det_size, settings.det_size))
+                gc.collect()
+                self._app = app
+                logger.info(
+                    "Lazy-loaded InsightFace model '%s' (det_size=%d, arena=False, mem_pattern=False, intra=1, inter=1).",
+                    settings.insightface_model,
+                    settings.det_size,
+                )
+                return app
+            finally:
+                ort.InferenceSession = original_session  # type: ignore[assignment]
 
     def _require_app(self) -> FaceAnalysis:
-        if self._app is None:
-            self.load_model()
-        assert self._app is not None
-        return self._app
+        return self.load_model()
 
     def extract_target_embedding_from_images(
         self,
@@ -218,3 +235,8 @@ class FaceService:
 
 
 face_service = FaceService()
+
+
+def get_face_app() -> FaceAnalysis:
+    """Thread-safe lazy singleton accessor for InsightFace buffalo_sc."""
+    return face_service.load_model()

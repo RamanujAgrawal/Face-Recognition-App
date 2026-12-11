@@ -16,7 +16,7 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel \
     && pip install --no-cache-dir numpy==1.26.4 cython \
     && pip install --no-cache-dir -r requirements.txt
 
-# Stage 2: Render Free Tier (512 MB RAM / 0.1 CPU) optimized runtime
+# Stage 2: Render Free Tier (512 MB RAM / < 320 MB peak) optimized runtime
 FROM python:3.11-slim AS runtime
 
 WORKDIR /app
@@ -32,15 +32,17 @@ COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    MALLOC_ARENA_MAX=2 \
     OMP_NUM_THREADS=1 \
     OPENBLAS_NUM_THREADS=1 \
     MKL_NUM_THREADS=1 \
-    INSIGHTFACE_HOME=/app/models
+    NUMEXPR_NUM_THREADS=1 \
+    INSIGHTFACE_HOME=/root/.insightface
 
-# Pre-download and prepare buffalo_s weights during build so cold starts are fast
-RUN mkdir -p /app/models /tmp/face_extractor \
-    && python -c "import os; from insightface.app import FaceAnalysis; app = FaceAnalysis(name='buffalo_s', root=os.environ['INSIGHTFACE_HOME'], providers=['CPUExecutionProvider'], allowed_modules=['detection', 'recognition']); app.prepare(ctx_id=0, det_size=(640, 640))" \
-    && rm -f /app/models/models/buffalo_s.zip
+# Pre-download ONLY buffalo_sc (detection + recognition) during build
+RUN mkdir -p /root/.insightface /tmp/face_extractor \
+    && python -c "from insightface.app import FaceAnalysis; FaceAnalysis(name='buffalo_sc', root='/root/.insightface', allowed_modules=['detection', 'recognition'])" \
+    && rm -f /root/.insightface/models/buffalo_sc.zip
 
 COPY main.py .
 COPY app ./app

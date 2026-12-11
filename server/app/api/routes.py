@@ -130,6 +130,7 @@ async def create_scan_job(
     ref_dir.mkdir(parents=True, exist_ok=True)
 
     try:
+        await face_service.ensure_loaded()
         if has_video and reference_video is not None:
             suffix = Path(reference_video.filename or "capture.webm").suffix or ".webm"
             video_path = ref_dir / f"reference{suffix}"

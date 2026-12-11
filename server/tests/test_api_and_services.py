@@ -363,14 +363,82 @@ def test_lightweight_health_and_cors_trailing_slash_stripping(monkeypatch):
     ]
 
     with patch.object(face_service, "load_model", return_value=None) as mock_load:
-        client = TestClient(app)
-        res_health = client.get("/health")
-        res_root = client.get("/")
+        with TestClient(app) as client:
+            res_health = client.get("/health")
+            res_root = client.get("/")
 
     assert res_health.status_code == 200
     assert res_health.json() == {"status": "ok"}
     assert res_root.status_code == 200
     assert res_root.json() == {"status": "ok"}
-    # Lightweight endpoints must not trigger extra model load calls beyond lifespan
-    assert mock_load.call_count <= 1
+    # Startup and health checks must NOT eagerly load InsightFace into RAM
+    assert mock_load.call_count == 0
+
+
+def test_lazy_model_load_uses_buffalo_sc_allowed_modules_and_gc():
+    import asyncio
+    import sys
+    import types
+    import onnxruntime as ort
+    from app.services.face_service import get_face_app
+
+    captured_kwargs = {}
+    captured_ort_args = {}
+
+    class FakeFaceAnalysis:
+        def __init__(self, **kwargs):
+            captured_kwargs.update(kwargs)
+            # Simulate InsightFace creating an ONNX Runtime session during __init__
+            try:
+                ort.InferenceSession("dummy.onnx")
+            except Exception:
+                pass
+
+        def prepare(self, **kwargs):
+            captured_kwargs["prepare"] = kwargs
+
+    class FakeBaseSession:
+        def __init__(self, path_or_bytes, sess_options=None, providers=None, **kwargs):
+            captured_ort_args["enable_cpu_mem_arena"] = sess_options.enable_cpu_mem_arena
+            captured_ort_args["enable_mem_pattern"] = sess_options.enable_mem_pattern
+            captured_ort_args["intra_op_num_threads"] = sess_options.intra_op_num_threads
+            captured_ort_args["inter_op_num_threads"] = sess_options.inter_op_num_threads
+            captured_ort_args["providers"] = providers
+
+    fake_insightface = types.ModuleType("insightface")
+    fake_app_mod = types.ModuleType("insightface.app")
+    fake_app_mod.FaceAnalysis = FakeFaceAnalysis
+    fake_insightface.app = fake_app_mod
+
+    face_service._app = None
+    face_service._async_lock = None
+    try:
+        with (
+            patch.dict(sys.modules, {"insightface": fake_insightface, "insightface.app": fake_app_mod}),
+            patch("app.services.face_service.ort.InferenceSession", FakeBaseSession),
+            patch("app.services.face_service.gc.collect") as mock_gc,
+        ):
+            app_instance = get_face_app()
+            assert app_instance is not None
+            assert face_service.is_loaded is True
+            assert captured_kwargs["name"] == "buffalo_sc"
+            assert captured_kwargs["allowed_modules"] == ["detection", "recognition"]
+            assert captured_kwargs["prepare"] == {"ctx_id": -1, "det_size": (640, 640)}
+            assert captured_ort_args == {
+                "enable_cpu_mem_arena": False,
+                "enable_mem_pattern": False,
+                "intra_op_num_threads": 1,
+                "inter_op_num_threads": 1,
+                "providers": ["CPUExecutionProvider"],
+            }
+            assert mock_gc.call_count == 1
+
+            # Subsequent ensure_loaded() reuses cached singleton without reloading
+            asyncio.run(face_service.ensure_loaded())
+            assert mock_gc.call_count == 1
+            assert settings.max_image_edge == 1024
+            assert settings.gc_interval_images == 25
+    finally:
+        face_service._app = None
+        face_service._async_lock = None
 

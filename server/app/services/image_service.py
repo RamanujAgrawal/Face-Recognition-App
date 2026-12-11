@@ -20,7 +20,7 @@ def _to_rgb(img: Image.Image) -> Image.Image:
     return img.convert("RGB")
 
 
-def load_for_inference(path: Path, max_edge: int = 1280) -> np.ndarray:
+def load_for_inference(path: Path, max_edge: int = 1024) -> np.ndarray:
     """
     Open an image from disk with minimal RAM footprint:
     - Apply JPEG DCT draft() scaling when applicable

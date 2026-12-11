@@ -11,7 +11,6 @@ from app.api.routes import router
 from app.config import settings
 from app.models import ApiError
 from app.services.cleanup_service import periodic_cleanup_loop
-from app.services.face_service import face_service
 
 logging.basicConfig(
     level=logging.INFO,
@@ -24,7 +23,6 @@ logger = logging.getLogger(__name__)
 async def lifespan(_: FastAPI):
     settings.temp_dir.mkdir(parents=True, exist_ok=True)
     database.init_db()
-    face_service.load_model()
 
     stop_event = asyncio.Event()
     cleanup_task = asyncio.create_task(periodic_cleanup_loop(stop_event))
