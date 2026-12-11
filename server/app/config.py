@@ -1,0 +1,45 @@
+import os
+import tempfile
+from pathlib import Path
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_temp_dir() -> Path:
+    return Path(tempfile.gettempdir()) / "face_extractor"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    google_drive_api_key: str = ""
+    cors_origins: str = "http://localhost:5173"
+    temp_dir: Path = _default_temp_dir()
+    db_path: Path | None = None
+    session_ttl_seconds: int = 3600
+    insightface_home: str = os.path.expanduser("~/.insightface")
+    insightface_model: str = "buffalo_l"
+    det_size: int = 1024
+    max_image_edge: int = 1600
+    thumb_max_edge: int = 360
+    output_jpg_quality: int = 95
+    max_ref_images: int = 5
+    max_ref_video_mb: int = 15
+    disk_usage_max_percent: int = 80
+    gc_interval_images: int = 50
+    drive_page_size: int = 100
+
+    @property
+    def resolved_db_path(self) -> Path:
+        return self.db_path if self.db_path is not None else self.temp_dir / "jobs.db"
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        origins = [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+        return origins or ["http://localhost:5173"]
+
+
+settings = Settings()

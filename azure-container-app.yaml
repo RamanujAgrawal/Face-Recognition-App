@@ -1,0 +1,61 @@
+# Azure Container Apps Deployment Specification (2 vCPU / 4 GiB RAM)
+# Apply with: az containerapp update --name <app-name> --resource-group <rg> --yaml azure-container-app.yaml
+type: Microsoft.App/containerApps
+properties:
+  configuration:
+    activeRevisionsMode: Single
+    ingress:
+      external: true
+      targetPort: 8000
+      transport: auto
+      allowInsecure: false
+    secrets:
+      - name: google-drive-api-key
+        value: "<SET_GOOGLE_DRIVE_API_KEY>"
+  template:
+    containers:
+      - name: face-extractor-api
+        image: <REGISTRY>.azurecr.io/face-extractor-api:latest
+        resources:
+          cpu: 2.0
+          memory: 4Gi
+        env:
+          - name: GOOGLE_DRIVE_API_KEY
+            secretRef: google-drive-api-key
+          - name: CORS_ORIGINS
+            value: "https://<YOUR_VERCEL_DOMAIN>"
+          - name: INSIGHTFACE_HOME
+            value: "/app/models"
+          - name: TEMP_DIR
+            value: "/tmp/face_extractor"
+          - name: DB_PATH
+            value: "/tmp/face_extractor/jobs.db"
+          - name: SESSION_TTL_SECONDS
+            value: "3600"
+          - name: OMP_NUM_THREADS
+            value: "2"
+          - name: OPENBLAS_NUM_THREADS
+            value: "2"
+          - name: MKL_NUM_THREADS
+            value: "2"
+        probes:
+          - type: Startup
+            httpGet:
+              path: /api/health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12
+          - type: Readiness
+            httpGet:
+              path: /api/health
+              port: 8000
+            periodSeconds: 15
+          - type: Liveness
+            httpGet:
+              path: /api/health
+              port: 8000
+            periodSeconds: 30
+    scale:
+      minReplicas: 1
+      maxReplicas: 1
