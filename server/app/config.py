@@ -24,11 +24,15 @@ class Settings(BaseSettings):
     insightface_model: str = "buffalo_sc"
     det_size: int = 640
     max_image_edge: int = 1024
+    match_max_edge: int = 2048
     thumb_max_edge: int = 360
-    output_jpg_quality: int = 92
+    output_jpg_quality: int = 88
     max_ref_images: int = 5
     max_ref_video_mb: int = 15
-    disk_usage_max_percent: int = 80
+    max_fallback_file_bytes: int = 25 * 1024 * 1024
+    min_free_bytes: int = 35 * 1024 * 1024
+    stale_session_max_age_seconds: int = 900
+    sse_heartbeat_seconds: float = 3.0
     gc_interval_images: int = 25
     drive_page_size: int = 100
 

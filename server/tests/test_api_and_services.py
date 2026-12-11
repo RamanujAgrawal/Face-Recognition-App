@@ -86,19 +86,20 @@ def test_image_service_rgb_conversion_and_thumbnail(tmp_path):
     dest = tmp_path / "out.jpg"
     thumb = tmp_path / "thumb.jpg"
 
-    rgba = Image.new("RGBA", (1600, 800), (20, 120, 220, 128))
+    rgba = Image.new("RGBA", (3000, 1500), (20, 120, 220, 128))
     rgba.save(src, format="PNG")
 
     bgr = image_service.load_for_inference(src, max_edge=640)
     assert bgr.shape == (320, 640, 3)
 
-    w, h = image_service.save_matched_jpg(src, dest, thumb, quality=92, thumb_max_edge=360)
-    assert (w, h) == (1600, 800)
+    w, h = image_service.save_matched_jpg(src, dest, thumb, quality=88, thumb_max_edge=360, max_edge=2048)
+    assert (w, h) == (2048, 1024)
     assert dest.exists() and thumb.exists()
 
     with Image.open(dest) as out_img, Image.open(thumb) as th_img:
         assert out_img.format == "JPEG"
         assert out_img.mode == "RGB"
+        assert out_img.size == (2048, 1024)
         assert th_img.size == (360, 180)
 
 
@@ -108,14 +109,14 @@ def test_zip_streamer_deduplication(tmp_path):
     Image.new("RGB", (64, 64), (255, 0, 0)).save(f1, format="JPEG")
     Image.new("RGB", (64, 64), (0, 255, 0)).save(f2, format="JPEG")
 
-    zs, size = build_zip_stream(
+    zs, count = build_zip_stream(
         [
             {"file_path": str(f1), "output_filename": "IMG_001.jpg"},
             {"file_path": str(f2), "output_filename": "IMG_001.jpg"},
         ]
     )
+    assert count == 2
     payload = b"".join(zs)
-    assert len(payload) == size
 
     with zipfile.ZipFile(io.BytesIO(payload)) as zf:
         assert sorted(zf.namelist()) == ["IMG_001 (2).jpg", "IMG_001.jpg"]
@@ -126,7 +127,9 @@ def test_download_lifecycle_one_by_one_vs_combined_zip():
         client = TestClient(app)
 
     job_id = "job_cleanup_test"
-    _, matches_dir = cleanup_service.ensure_job_dirs(job_id)
+    cleanup_service.ensure_job_dirs(job_id)
+    matches_dir = cleanup_service.get_job_dir(job_id) / "matches"
+    matches_dir.mkdir(parents=True, exist_ok=True)
     database.create_job(
         job_id=job_id,
         auth_mode="api_key",
@@ -305,13 +308,28 @@ def test_job_runner_streaming_pipeline_deletes_incoming_files(tmp_path):
     target_vec[0] = 1.0
 
     entries = [
-        drive_service.DriveImageEntry(file_id="f1", name="match.png", extension=".png", folder_path="/"),
-        drive_service.DriveImageEntry(file_id="f2", name="other.jpg", extension=".jpg", folder_path="/"),
+        drive_service.DriveImageEntry(
+            file_id="f1",
+            name="match.png",
+            extension=".png",
+            folder_path="/",
+            size=5_000_000,
+            thumbnail_link="https://lh3.googleusercontent.com/abc=s220",
+        ),
+        drive_service.DriveImageEntry(
+            file_id="f2",
+            name="other.jpg",
+            extension=".jpg",
+            folder_path="/",
+            size=2_000_000,
+            thumbnail_link="https://lh3.googleusercontent.com/def=s220",
+        ),
     ]
 
-    def fake_download(_client, file_id, dest_path, _using_oauth):
-        color = (255, 0, 0) if file_id == "f1" else (0, 0, 255)
-        Image.new("RGB", (120, 120), color).save(dest_path)
+    def fake_download(_client, entry, dest_path, _token):
+        color = (255, 0, 0) if entry.file_id == "f1" else (0, 0, 255)
+        Image.new("RGB", (120, 120), color).save(dest_path, format="JPEG")
+        return True
 
     def fake_score(bgr, _target):
         # Match only red image (BGR blue channel == 0, red channel > 200)
@@ -322,7 +340,7 @@ def test_job_runner_streaming_pipeline_deletes_incoming_files(tmp_path):
     with (
         patch("app.services.drive_service.get_drive_service", return_value=MagicMock()),
         patch("app.services.drive_service.list_drive_images_recursive", return_value=entries),
-        patch("app.services.drive_service.download_drive_file_to_path", side_effect=fake_download),
+        patch("app.services.drive_service.download_image_for_detection", side_effect=fake_download),
         patch.object(face_service, "score_image", side_effect=fake_score),
     ):
         asyncio.run(
@@ -343,12 +361,91 @@ def test_job_runner_streaming_pipeline_deletes_incoming_files(tmp_path):
 
     # Incoming /current directory must be completely empty after processing
     assert list(cleanup_service.get_current_dir(job_id).iterdir()) == []
+    # Metadata-only mode: no /matches directory is written during scanning
+    assert not (cleanup_service.get_job_dir(job_id) / "matches").exists()
 
     matches = database.list_matches(job_id)
     assert len(matches) == 1
     assert matches[0]["output_filename"] == "match.jpg"
-    assert Path(matches[0]["file_path"]).exists()
-    assert Path(matches[0]["thumb_path"]).exists()
+    assert matches[0]["file_path"] == ""
+    assert matches[0]["thumbnail_link"] == "https://lh3.googleusercontent.com/abc=s220"
+
+
+def test_thumbnail_link_detection_fallback_and_ondemand_zip_streaming(tmp_path):
+    assert (
+        drive_service.rewrite_thumbnail_url("https://lh3.googleusercontent.com/x=s220", 1280)
+        == "https://lh3.googleusercontent.com/x=s1280"
+    )
+    assert (
+        drive_service.rewrite_thumbnail_url("https://lh3.googleusercontent.com/x=s220", 2048)
+        == "https://lh3.googleusercontent.com/x=s2048"
+    )
+
+    # 1. Oversized fallback file (> 25 MB) without thumbnailLink is skipped safely
+    oversized = drive_service.DriveImageEntry(
+        file_id="big_raw",
+        name="photo.heic",
+        extension=".heic",
+        folder_path="/",
+        size=30 * 1024 * 1024,
+        thumbnail_link=None,
+    )
+    dest = tmp_path / "big.heic"
+    with patch("app.services.drive_service.download_drive_file_to_path") as mock_get_media:
+        ok = drive_service.download_image_for_detection(MagicMock(), oversized, dest, None)
+        assert ok is False
+        assert mock_get_media.call_count == 0
+
+    # 2. On-demand streaming single photo & ZIP directly from Drive without disk matches
+    with patch.object(face_service, "load_model", return_value=None):
+        client = TestClient(app)
+
+    job_id = "job_ondemand"
+    database.create_job(
+        job_id=job_id,
+        auth_mode="oauth",
+        reference_mode="photos",
+        folder_id="fld1234567890",
+        folder_name="Private RAWs",
+        threshold=0.45,
+    )
+    cleanup_service.store_job_token(job_id, "tok_in_memory")
+    database.insert_match(
+        photo_id="m1",
+        job_id=job_id,
+        drive_file_id="drv_1",
+        original_name="IMG_99.PNG",
+        output_filename="IMG_99.jpg",
+        folder_path="/",
+        similarity=0.68,
+        faces_detected=1,
+        width=1280,
+        height=960,
+        thumbnail_link="https://lh3.googleusercontent.com/p99=s220",
+    )
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (10, 80, 160)).save(buf, format="JPEG")
+    jpg_bytes = buf.getvalue()
+
+    def fake_stream_match(**kwargs):
+        assert kwargs["access_token"] == "tok_in_memory"
+        return iter([jpg_bytes]), "IMG_99.jpg", "image/jpeg"
+
+    with patch("app.services.drive_service.stream_match_from_drive", side_effect=fake_stream_match):
+        single_res = client.get(f"/api/jobs/{job_id}/photos/m1?download=1")
+        assert single_res.status_code == 200
+        assert single_res.content == jpg_bytes
+
+        zip_res = client.post(f"/api/jobs/{job_id}/download-zip", json={})
+        assert zip_res.status_code == 200
+        assert zip_res.headers.get("x-session-cleared") == "true"
+        with zipfile.ZipFile(io.BytesIO(zip_res.content)) as zf:
+            assert zf.namelist() == ["IMG_99.jpg"]
+            assert zf.read("IMG_99.jpg") == jpg_bytes
+
+    # In-memory token was cleared after full ZIP completion
+    assert cleanup_service.get_job_token(job_id) is None
 
 
 def test_lightweight_health_and_cors_trailing_slash_stripping(monkeypatch):
@@ -437,8 +534,71 @@ def test_lazy_model_load_uses_buffalo_sc_allowed_modules_and_gc():
             asyncio.run(face_service.ensure_loaded())
             assert mock_gc.call_count == 1
             assert settings.max_image_edge == 1024
+            assert settings.match_max_edge == 2048
+            assert settings.output_jpg_quality == 88
             assert settings.gc_interval_images == 25
     finally:
         face_service._app = None
         face_service._async_lock = None
+
+
+def test_free_bytes_disk_check_and_stale_session_cleanup():
+    import os
+    import time
+    from collections import namedtuple
+
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+
+    # Even if total is small and used% > 90%, >= 35 MB free passes cleanly
+    with patch("app.services.cleanup_service.shutil.disk_usage", return_value=Usage(500_000_000, 460_000_000, 40 * 1024 * 1024)):
+        assert cleanup_service.has_disk_headroom() is True
+
+    # Less than 35 MB free triggers False
+    with patch("app.services.cleanup_service.shutil.disk_usage", return_value=Usage(500_000_000, 470_000_000, 30 * 1024 * 1024)):
+        assert cleanup_service.has_disk_headroom() is False
+
+    # Stale session cleanup removes orphaned, completed, and >15 min folders while sparing active job
+    active_dir = cleanup_service.get_job_dir("active_job")
+    orphan_dir = cleanup_service.get_job_dir("orphan_job")
+    completed_dir = cleanup_service.get_job_dir("done_job")
+    old_processing_dir = cleanup_service.get_job_dir("old_job")
+    for d in (active_dir, orphan_dir, completed_dir, old_processing_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    database.create_job(
+        job_id="active_job",
+        auth_mode="api_key",
+        reference_mode="photos",
+        folder_id="f1",
+        folder_name="Active",
+        threshold=0.45,
+    )
+    database.create_job(
+        job_id="done_job",
+        auth_mode="api_key",
+        reference_mode="photos",
+        folder_id="f2",
+        folder_name="Done",
+        threshold=0.45,
+    )
+    database.update_job("done_job", status="completed")
+
+    database.create_job(
+        job_id="old_job",
+        auth_mode="api_key",
+        reference_mode="photos",
+        folder_id="f3",
+        folder_name="Old",
+        threshold=0.45,
+    )
+    past = time.time() - 1000
+    os.utime(old_processing_dir, (past, past))
+
+    removed = cleanup_service.cleanup_stale_sessions(active_job_id="active_job", max_age_seconds=900)
+    assert removed == 3
+    assert active_dir.exists()
+    assert not orphan_dir.exists()
+    assert not completed_dir.exists()
+    assert not old_processing_dir.exists()
+    assert database.get_job("done_job")["session_cleared"] == 1
 

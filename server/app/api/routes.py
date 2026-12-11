@@ -1,5 +1,6 @@
 import asyncio
 import shutil
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -37,8 +38,11 @@ def _extract_bearer_token(authorization: Optional[str]) -> Optional[str]:
 
 def _match_row_to_item(job_id: str, row: dict) -> MatchItem:
     photo_id = row["id"]
+    image_url = f"/api/jobs/{job_id}/photos/{photo_id}"
+    thumb_url = f"/api/jobs/{job_id}/photos/{photo_id}?variant=thumb"
     return MatchItem(
         photo_id=photo_id,
+        file_id=row["drive_file_id"],
         filename=row["output_filename"],
         original_name=row["original_name"],
         folder_path=row["folder_path"],
@@ -46,8 +50,9 @@ def _match_row_to_item(job_id: str, row: dict) -> MatchItem:
         faces_detected=row["faces_detected"],
         width=row["width"],
         height=row["height"],
-        image_url=f"/api/jobs/{job_id}/photos/{photo_id}",
-        thumb_url=f"/api/jobs/{job_id}/photos/{photo_id}?variant=thumb",
+        image_url=image_url,
+        thumb_url=thumb_url,
+        preview_url=thumb_url,
     )
 
 
@@ -118,7 +123,6 @@ async def create_scan_job(
     access_token = _extract_bearer_token(authorization)
     folder_id = drive_service.parse_drive_folder_id(drive_url)
 
-    # Pre-flight folder check before running ML or queuing
     folder_meta = await asyncio.to_thread(
         drive_service.verify_folder_access,
         folder_id,
@@ -174,6 +178,8 @@ async def create_scan_job(
         folder_name=folder_meta["name"],
         threshold=threshold,
     )
+    # Keep token strictly in RAM for on-demand Drive streaming during the session
+    cleanup_service.store_job_token(job_id, access_token)
 
     background_tasks.add_task(
         job_runner.run_job,
@@ -238,7 +244,6 @@ async def stream_job_events(job_id: str) -> StreamingResponse:
     async def _event_generator():
         q = job_runner.subscribe(job_id)
         try:
-            # Emit current snapshot immediately so late subscribers sync up cleanly
             latest = database.get_job(job_id)
             if latest:
                 yield format_sse_frame(
@@ -284,9 +289,9 @@ async def stream_job_events(job_id: str) -> StreamingResponse:
 
             while True:
                 try:
-                    msg = await asyncio.wait_for(q.get(), timeout=15.0)
+                    msg = await asyncio.wait_for(q.get(), timeout=settings.sse_heartbeat_seconds)
                 except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
+                    yield format_sse_frame("heartbeat", {"ts": time.time()})
                     continue
 
                 if msg is None:
@@ -314,7 +319,8 @@ async def get_matched_photo(
     photo_id: str,
     variant: str = Query("full", pattern="^(full|thumb)$"),
     download: bool = Query(False),
-) -> FileResponse:
+    authorization: Optional[str] = Header(default=None),
+):
     job = database.get_job(job_id)
     if not job:
         raise ApiError(404, "JOB_NOT_FOUND", "Scan session not found or already expired.")
@@ -322,32 +328,43 @@ async def get_matched_photo(
         raise ApiError(
             410,
             "SESSION_CLEARED",
-            "Temporary session files were cleared after downloading the combined ZIP archive.",
+            "Session was cleared after downloading the combined ZIP archive.",
         )
 
     match = database.get_match(job_id, photo_id)
     if not match:
         raise ApiError(404, "PHOTO_NOT_FOUND", "Matched photo not found.")
 
-    target_path = Path(match["thumb_path"] if variant == "thumb" else match["file_path"])
-    if not target_path.exists():
-        raise ApiError(404, "PHOTO_FILE_MISSING", "Photo file is no longer available on disk.")
+    raw_local = match.get("thumb_path") if variant == "thumb" else match.get("file_path")
+    if raw_local and Path(raw_local).exists():
+        headers = {}
+        if download:
+            headers["Content-Disposition"] = f'attachment; filename="{match["output_filename"]}"'
+        return FileResponse(path=Path(raw_local), media_type="image/jpeg", headers=headers)
 
-    headers = {}
-    if download:
-        headers["Content-Disposition"] = f'attachment; filename="{match["output_filename"]}"'
-
-    return FileResponse(
-        path=target_path,
-        media_type="image/jpeg",
-        headers=headers,
+    access_token = _extract_bearer_token(authorization) or cleanup_service.get_job_token(job_id)
+    size_px = 480 if variant == "thumb" else 2048
+    chunk_iter, dl_name, media_type = await asyncio.to_thread(
+        drive_service.stream_match_from_drive,
+        file_id=match["drive_file_id"],
+        thumbnail_link=match.get("thumbnail_link"),
+        original_name=match["original_name"],
+        access_token=access_token,
+        size_px=size_px,
     )
+
+    headers = {"Cache-Control": "private, max-age=300"}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="{dl_name}"'
+
+    return StreamingResponse(chunk_iter, media_type=media_type, headers=headers)
 
 
 @router.post("/jobs/{job_id}/download-zip")
 async def download_matches_zip(
     job_id: str,
     body: Optional[DownloadZipRequest] = None,
+    authorization: Optional[str] = Header(default=None),
 ) -> StreamingResponse:
     job = database.get_job(job_id)
     if not job:
@@ -356,7 +373,7 @@ async def download_matches_zip(
         raise ApiError(
             410,
             "SESSION_CLEARED",
-            "Temporary session files were already cleared after your combined ZIP download.",
+            "Session was already cleared after your combined ZIP download.",
         )
 
     all_matches = database.list_matches(job_id)
@@ -375,9 +392,10 @@ async def download_matches_zip(
     if not selected_matches:
         raise ApiError(400, "NO_PHOTOS_SELECTED", "Select at least one photo to download.")
 
-    zs, content_length = build_zip_stream(selected_matches)
-    if content_length == 0:
-        raise ApiError(404, "PHOTO_FILE_MISSING", "Selected photo files are no longer available on disk.")
+    access_token = _extract_bearer_token(authorization) or cleanup_service.get_job_token(job_id)
+    zs, added_count = build_zip_stream(selected_matches, access_token=access_token)
+    if added_count == 0:
+        raise ApiError(404, "PHOTO_FILE_MISSING", "Selected photos are no longer available.")
 
     def _stream_and_cleanup():
         completed = False
@@ -386,16 +404,14 @@ async def download_matches_zip(
                 yield chunk
             completed = True
         finally:
-            # Purge session directory only after a full combined ZIP finishes streaming cleanly
             if completed and is_full_combined:
                 cleanup_service.purge_job_files(job_id, mark_cleared=True)
 
     zip_filename = f"matched_photos_{job_id[:8]}.zip"
     headers = {
         "Content-Disposition": f'attachment; filename="{zip_filename}"',
-        "Content-Length": str(content_length),
         "X-Session-Cleared": "true" if is_full_combined else "false",
-        "Access-Control-Expose-Headers": "Content-Disposition, Content-Length, X-Session-Cleared",
+        "Access-Control-Expose-Headers": "Content-Disposition, X-Session-Cleared",
     }
 
     return StreamingResponse(

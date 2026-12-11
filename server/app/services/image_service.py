@@ -53,13 +53,14 @@ def save_matched_jpg(
     src_path: Path,
     dest_path: Path,
     thumb_path: Path,
-    quality: int = 92,
+    quality: int = 88,
     thumb_max_edge: int = 360,
+    max_edge: int = 2048,
 ) -> tuple[int, int]:
     """
-    Convert the matched original image on disk to RGB JPEG (stripping bloated EXIF
-    thumbnails while preserving visual orientation) and generate a lightweight
-    gallery thumbnail. Returns (width, height).
+    Convert the matched original image on disk to high-quality web-resolution RGB
+    JPEG (max 2048px longest edge, stripping bloated EXIF thumbnails while preserving
+    visual orientation) and generate a lightweight gallery thumbnail. Returns (width, height).
     """
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     thumb_path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,6 +72,7 @@ def save_matched_jpg(
             transposed.close()
 
         try:
+            rgb_img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
             width, height = rgb_img.size
             rgb_img.save(dest_path, format="JPEG", quality=quality, optimize=True)
 

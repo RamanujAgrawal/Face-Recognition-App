@@ -224,7 +224,7 @@ export default function App() {
   const handleDownloadSingle = async (photo) => {
     if (!jobState?.jobId) return;
     try {
-      await downloadSinglePhoto(jobState.jobId, photo.photo_id, photo.filename);
+      await downloadSinglePhoto(jobState.jobId, photo.photo_id, photo.filename, getValidToken());
     } catch (err) {
       if (err?.code === "SESSION_CLEARED") {
         setJobState((prev) => ({ ...prev, sessionCleared: true }));
@@ -239,7 +239,11 @@ export default function App() {
     setActionToast(null);
     try {
       const selectedArray = selectedIds.size > 0 ? Array.from(selectedIds) : null;
-      const { sessionCleared } = await downloadZipArchive(jobState.jobId, selectedArray);
+      const { sessionCleared } = await downloadZipArchive(
+        jobState.jobId,
+        selectedArray,
+        getValidToken()
+      );
       if (sessionCleared) {
         setJobState((prev) => ({ ...prev, sessionCleared: true }));
         setLightboxPhoto(null);

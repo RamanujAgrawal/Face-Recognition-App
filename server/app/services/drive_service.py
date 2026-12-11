@@ -6,8 +6,9 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
+import httpx
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -21,20 +22,13 @@ logger = logging.getLogger(__name__)
 FOLDER_MIME = "application/vnd.google-apps.folder"
 SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic"}
-SUPPORTED_MIME_TYPES = {
-    "image/jpeg",
-    "image/jpg",
-    "image/png",
-    "image/webp",
-    "image/heic",
-    "image/heif",
-}
 
 _FOLDER_ID_PATTERNS = [
     re.compile(r"/folders/([a-zA-Z0-9_-]{10,})"),
     re.compile(r"[?&]id=([a-zA-Z0-9_-]{10,})"),
 ]
 _RAW_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{10,}$")
+_THUMB_SIZE_RE = re.compile(r"=s\d+(?=$|[?&])")
 
 
 @dataclass
@@ -43,6 +37,8 @@ class DriveImageEntry:
     name: str
     extension: str
     folder_path: str
+    size: Optional[int] = None
+    thumbnail_link: Optional[str] = None
 
 
 def parse_drive_folder_id(drive_url: str) -> str:
@@ -70,6 +66,14 @@ def parse_drive_folder_id(drive_url: str) -> str:
         "INVALID_DRIVE_URL",
         "Could not extract a Google Drive folder ID from that URL. Example: https://drive.google.com/drive/folders/...",
     )
+
+
+def rewrite_thumbnail_url(thumbnail_link: str, size_px: int) -> str:
+    if _THUMB_SIZE_RE.search(thumbnail_link):
+        return _THUMB_SIZE_RE.sub(f"=s{size_px}", thumbnail_link, count=1)
+    if thumbnail_link.endswith("=s220"):
+        return f"{thumbnail_link[:-5]}=s{size_px}"
+    return f"{thumbnail_link}=s{size_px}"
 
 
 def get_drive_service(access_token: Optional[str] = None):
@@ -251,7 +255,7 @@ def list_drive_images_recursive(
                     q=f"'{cid}' in parents and trashed = false",
                     pageSize=settings.drive_page_size,
                     pageToken=pt,
-                    fields="nextPageToken, files(id, name, mimeType, shortcutDetails)",
+                    fields="nextPageToken, files(id, name, mimeType, size, shortcutDetails, thumbnailLink)",
                     supportsAllDrives=True,
                     includeItemsFromAllDrives=True,
                 )
@@ -281,12 +285,20 @@ def list_drive_images_recursive(
 
                 ext = _infer_image_extension(item_name, mime_type)
                 if ext:
+                    raw_size = item.get("size")
+                    try:
+                        parsed_size = int(raw_size) if raw_size is not None else None
+                    except (TypeError, ValueError):
+                        parsed_size = None
+
                     results.append(
                         DriveImageEntry(
                             file_id=item_id,
                             name=item_name,
                             extension=ext,
                             folder_path=current_path or "/",
+                            size=parsed_size,
+                            thumbnail_link=item.get("thumbnailLink"),
                         )
                     )
 
@@ -330,3 +342,149 @@ def download_drive_file_to_path(
             if dest_path.exists():
                 dest_path.unlink(missing_ok=True)
             raise
+
+
+def _fetch_thumbnail_to_path(
+    thumbnail_link: str,
+    size_px: int,
+    dest_path: Path,
+    access_token: Optional[str],
+) -> bool:
+    url = rewrite_thumbnail_url(thumbnail_link, size_px)
+    headers = {"Authorization": f"Bearer {access_token}"} if access_token else {}
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+            with client.stream("GET", url, headers=headers) as resp:
+                if resp.status_code == 401 and access_token:
+                    raise ApiError(
+                        401,
+                        "DRIVE_TOKEN_EXPIRED",
+                        "Your Google Drive session expired. Please sign in with Google again to continue.",
+                    )
+                if resp.status_code != 200:
+                    return False
+
+                written = 0
+                with open(dest_path, "wb") as fh:
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        if chunk:
+                            fh.write(chunk)
+                            written += len(chunk)
+                if written == 0:
+                    dest_path.unlink(missing_ok=True)
+                    return False
+                return True
+    except ApiError:
+        dest_path.unlink(missing_ok=True)
+        raise
+    except Exception:
+        dest_path.unlink(missing_ok=True)
+        return False
+
+
+def download_image_for_detection(
+    drive,
+    entry: DriveImageEntry,
+    dest_path: Path,
+    access_token: Optional[str],
+) -> bool:
+    """
+    Download a lightweight preview (=s1280) via thumbnailLink for fast, low-RAM
+    face detection. Falls back to files().get_media() only when thumbnailLink is
+    missing or fails, skipping fallback files larger than 25 MB.
+    """
+    if entry.thumbnail_link:
+        if _fetch_thumbnail_to_path(entry.thumbnail_link, 1280, dest_path, access_token):
+            return True
+
+    if entry.size is not None and entry.size > settings.max_fallback_file_bytes:
+        logger.info(
+            "Skipping fallback download for %s (%d bytes > 25 MB limit).",
+            entry.name,
+            entry.size,
+        )
+        return False
+
+    download_drive_file_to_path(
+        drive=drive,
+        file_id=entry.file_id,
+        dest_path=dest_path,
+        using_oauth=bool(access_token),
+    )
+    return True
+
+
+def iter_drive_media_chunks(
+    file_id: str,
+    access_token: Optional[str],
+    chunk_size: int = 524288,
+) -> Iterator[bytes]:
+    """Stream raw bytes from Drive files().get_media() without buffering the file in RAM."""
+    using_oauth = bool(access_token)
+    drive = get_drive_service(access_token)
+    request = drive.files().get_media(fileId=file_id, supportsAllDrives=True)
+    buf = io.BytesIO()
+    downloader = MediaIoBaseDownload(buf, request, chunksize=chunk_size)
+
+    done = False
+    while not done:
+        buf.seek(0)
+        buf.truncate(0)
+        try:
+            _, done = downloader.next_chunk()
+        except HttpError as err:
+            raise translate_http_error(err, using_oauth) from err
+        chunk = buf.getvalue()
+        if chunk:
+            yield chunk
+
+
+def stream_match_from_drive(
+    *,
+    file_id: str,
+    thumbnail_link: Optional[str],
+    original_name: str,
+    access_token: Optional[str],
+    size_px: int = 2048,
+) -> tuple[Iterator[bytes], str, str]:
+    """
+    Stream a matched image directly from Google Drive on demand.
+    Prefers thumbnailLink (=s{size_px}) JPEG streaming, falling back to chunked
+    files().get_media(). Returns (byte_iterator, download_filename, media_type).
+    """
+    stem = Path(original_name).stem or file_id
+
+    if thumbnail_link:
+        url = rewrite_thumbnail_url(thumbnail_link, size_px)
+        headers = {"Authorization": f"Bearer {access_token}"} if access_token else {}
+        client = httpx.Client(timeout=45.0, follow_redirects=True)
+        req = client.build_request("GET", url, headers=headers)
+        resp = client.send(req, stream=True)
+        if resp.status_code == 200:
+            def _iter_thumb_and_close() -> Iterator[bytes]:
+                try:
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        if chunk:
+                            yield chunk
+                finally:
+                    resp.close()
+                    client.close()
+
+            return _iter_thumb_and_close(), f"{stem}.jpg", "image/jpeg"
+
+        status = resp.status_code
+        resp.close()
+        client.close()
+        if status == 401 and access_token:
+            raise ApiError(
+                401,
+                "DRIVE_TOKEN_EXPIRED",
+                "Your Google Drive session expired. Please sign in with Google again.",
+            )
+
+    ext = Path(original_name).suffix.lower()
+    fallback_name = f"{stem}{ext}" if ext else f"{stem}.jpg"
+    fallback_mime = "image/jpeg" if ext in (".jpg", ".jpeg") else "application/octet-stream"
+    return iter_drive_media_chunks(file_id, access_token), fallback_name, fallback_mime

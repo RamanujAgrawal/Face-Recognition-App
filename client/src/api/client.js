@@ -238,10 +238,11 @@ function triggerBlobDownload(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export async function downloadSinglePhoto(jobId, photoId, filename) {
+export async function downloadSinglePhoto(jobId, photoId, filename, accessToken = null) {
+  const headers = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
   const res = await fetchWithTimeout(
     `${API_BASE}/api/jobs/${jobId}/photos/${photoId}?download=1`,
-    {},
+    { headers },
     REQUEST_TIMEOUT_MS
   );
   if (!res.ok) {
@@ -251,12 +252,16 @@ export async function downloadSinglePhoto(jobId, photoId, filename) {
   triggerBlobDownload(blob, filename || `${photoId}.jpg`);
 }
 
-export async function downloadZipArchive(jobId, photoIds = null) {
+export async function downloadZipArchive(jobId, photoIds = null, accessToken = null) {
+  const headers = { "Content-Type": "application/json" };
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
   const res = await fetchWithTimeout(
     `${API_BASE}/api/jobs/${jobId}/download-zip`,
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ photo_ids: photoIds && photoIds.length ? photoIds : null }),
     },
     REQUEST_TIMEOUT_MS

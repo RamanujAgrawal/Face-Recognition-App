@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 class JobRunner:
-    """Sequential, memory-bounded background processor with SSE event broadcasting."""
+    """Sequential, metadata-only streaming processor with SSE event broadcasting."""
 
     def __init__(self) -> None:
         self._semaphore = asyncio.Semaphore(1)
@@ -47,7 +47,6 @@ class JobRunner:
             try:
                 q.put_nowait(payload)
             except asyncio.QueueFull:
-                # Drop oldest progress message if a slow client lags behind
                 try:
                     q.get_nowait()
                     q.put_nowait(payload)
@@ -73,13 +72,13 @@ class JobRunner:
         target_embedding: np.ndarray,
         access_token: Optional[str],
     ) -> None:
-        using_oauth = bool(access_token)
         drive_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"drive-{job_id[:8]}")
         loop = asyncio.get_running_loop()
 
         try:
             async with self._semaphore:
-                current_dir, matches_dir = cleanup_service.ensure_job_dirs(job_id)
+                cleanup_service.cleanup_stale_sessions(active_job_id=job_id)
+                current_dir = cleanup_service.ensure_job_dirs(job_id)
                 database.update_job(
                     job_id,
                     status="processing",
@@ -101,7 +100,6 @@ class JobRunner:
                     },
                 )
 
-                # Create dedicated Drive client on the single dedicated Drive I/O thread
                 drive_client = await loop.run_in_executor(
                     drive_executor,
                     drive_service.get_drive_service,
@@ -191,20 +189,51 @@ class JobRunner:
                                     raise ApiError(
                                         507,
                                         "DISK_LIMIT_REACHED",
-                                        "Server temporary storage exceeded 80% capacity.",
+                                        "Server temporary storage has less than 35 MB free.",
                                     )
                                 await asyncio.sleep(1.0)
                                 waited += 1
 
-                            local_path = current_dir / f"{entry.file_id}{entry.extension}"
-                            await loop.run_in_executor(
+                            ext = ".jpg" if entry.thumbnail_link else entry.extension
+                            local_path = current_dir / f"{entry.file_id}{ext}"
+                            downloaded = await loop.run_in_executor(
                                 drive_executor,
-                                drive_service.download_drive_file_to_path,
+                                drive_service.download_image_for_detection,
                                 drive_client,
-                                entry.file_id,
+                                entry,
                                 local_path,
-                                using_oauth,
+                                access_token,
                             )
+                            if not downloaded:
+                                counters["skipped"] += 1
+                                counters["scanned"] += 1
+                                msg = self._format_progress_message(
+                                    counters["scanned"],
+                                    total_count,
+                                    counters["matched"],
+                                )
+                                database.update_job(
+                                    job_id,
+                                    scanned_count=counters["scanned"],
+                                    skipped_count=counters["skipped"],
+                                    message=msg,
+                                )
+                                self._emit(
+                                    job_id,
+                                    "progress",
+                                    {
+                                        "status": "processing",
+                                        "stage": "scanning",
+                                        "discovered_files": total_count,
+                                        "scanned_count": counters["scanned"],
+                                        "total_count": total_count,
+                                        "matched_count": counters["matched"],
+                                        "skipped_count": counters["skipped"],
+                                        "message": msg,
+                                    },
+                                )
+                                continue
+
                             await queue.put((entry, local_path))
                     except BaseException as exc:
                         producer_error = exc
@@ -225,6 +254,7 @@ class JobRunner:
                                 local_path,
                                 settings.max_image_edge,
                             )
+                            height, width = int(bgr.shape[0]), int(bgr.shape[1])
                             similarity, faces_detected = await asyncio.to_thread(
                                 face_service.score_image,
                                 bgr,
@@ -234,19 +264,15 @@ class JobRunner:
 
                             if faces_detected > 0 and similarity >= threshold:
                                 photo_id = uuid.uuid4().hex[:12]
-                                output_filename = f"{Path(entry.name).stem}.jpg"
-                                dest_path = matches_dir / f"{photo_id}.jpg"
-                                thumb_path = matches_dir / f"{photo_id}_thumb.jpg"
-
-                                width, height = await asyncio.to_thread(
-                                    image_service.save_matched_jpg,
-                                    local_path,
-                                    dest_path,
-                                    thumb_path,
-                                    settings.output_jpg_quality,
-                                    settings.thumb_max_edge,
+                                stem = Path(entry.name).stem or entry.file_id
+                                ext = Path(entry.name).suffix.lower()
+                                output_filename = (
+                                    f"{stem}.jpg"
+                                    if entry.thumbnail_link or ext in (".jpg", ".jpeg", "")
+                                    else f"{stem}{ext}"
                                 )
 
+                                # Metadata-only storage: zero match files written to /tmp
                                 database.insert_match(
                                     photo_id=photo_id,
                                     job_id=job_id,
@@ -258,15 +284,20 @@ class JobRunner:
                                     faces_detected=faces_detected,
                                     width=width,
                                     height=height,
-                                    file_path=str(dest_path),
-                                    thumb_path=str(thumb_path),
+                                    file_path="",
+                                    thumb_path="",
+                                    thumbnail_link=entry.thumbnail_link,
+                                    file_size=entry.size,
                                 )
                                 counters["matched"] += 1
+                                image_url = f"/api/jobs/{job_id}/photos/{photo_id}"
+                                thumb_url = f"/api/jobs/{job_id}/photos/{photo_id}?variant=thumb"
                                 self._emit(
                                     job_id,
                                     "match",
                                     {
                                         "photo_id": photo_id,
+                                        "file_id": entry.file_id,
                                         "filename": output_filename,
                                         "original_name": entry.name,
                                         "folder_path": entry.folder_path,
@@ -274,8 +305,9 @@ class JobRunner:
                                         "faces_detected": faces_detected,
                                         "width": width,
                                         "height": height,
-                                        "image_url": f"/api/jobs/{job_id}/photos/{photo_id}",
-                                        "thumb_url": f"/api/jobs/{job_id}/photos/{photo_id}?variant=thumb",
+                                        "image_url": image_url,
+                                        "thumb_url": thumb_url,
+                                        "preview_url": thumb_url,
                                     },
                                 )
                         except Exception as exc:
@@ -383,7 +415,6 @@ class JobRunner:
                 {"code": "INTERNAL_ERROR", "detail": detail},
             )
         finally:
-            # Never retain OAuth tokens in memory once the job completes or fails
             access_token = None
             drive_executor.shutdown(wait=True)
             gc.collect()

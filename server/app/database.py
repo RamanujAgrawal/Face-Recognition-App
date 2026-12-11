@@ -71,13 +71,24 @@ def init_db() -> None:
                 faces_detected INTEGER NOT NULL,
                 width INTEGER NOT NULL,
                 height INTEGER NOT NULL,
-                file_path TEXT NOT NULL,
-                thumb_path TEXT NOT NULL,
+                file_path TEXT NOT NULL DEFAULT '',
+                thumb_path TEXT NOT NULL DEFAULT '',
+                thumbnail_link TEXT,
+                file_size INTEGER,
                 created_at REAL NOT NULL,
                 FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
             );
             """
         )
+        # Lightweight migration for pre-existing local SQLite databases
+        existing_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(matches);").fetchall()
+        }
+        if "thumbnail_link" not in existing_cols:
+            conn.execute("ALTER TABLE matches ADD COLUMN thumbnail_link TEXT;")
+        if "file_size" not in existing_cols:
+            conn.execute("ALTER TABLE matches ADD COLUMN file_size INTEGER;")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_matches_job_id ON matches(job_id);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_expires_at ON jobs(expires_at);")
 
@@ -143,17 +154,20 @@ def insert_match(
     faces_detected: int,
     width: int,
     height: int,
-    file_path: str,
-    thumb_path: str,
+    file_path: str = "",
+    thumb_path: str = "",
+    thumbnail_link: Optional[str] = None,
+    file_size: Optional[int] = None,
 ) -> None:
     with _connect() as conn:
         conn.execute(
             """
             INSERT INTO matches (
                 id, job_id, drive_file_id, original_name, output_filename, folder_path,
-                similarity, faces_detected, width, height, file_path, thumb_path, created_at
+                similarity, faces_detected, width, height, file_path, thumb_path,
+                thumbnail_link, file_size, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 photo_id,
@@ -168,6 +182,8 @@ def insert_match(
                 height,
                 file_path,
                 thumb_path,
+                thumbnail_link,
+                file_size,
                 time.time(),
             ),
         )

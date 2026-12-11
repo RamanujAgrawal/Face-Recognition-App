@@ -36,6 +36,7 @@ class JobCreateResponse(BaseModel):
 
 class MatchItem(BaseModel):
     photo_id: str
+    file_id: str = ""
     filename: str
     original_name: str
     folder_path: str
@@ -45,6 +46,7 @@ class MatchItem(BaseModel):
     height: int
     image_url: str
     thumb_url: str
+    preview_url: str = ""
 
 
 class JobStatusResponse(BaseModel):
